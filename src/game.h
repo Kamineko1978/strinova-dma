@@ -63,10 +63,13 @@ struct Entity {
     float    chx = 0, chy = 0;      // chest
     float    plx = 0, ply = 0;      // pelvis
     bool     onScreen = false;
-    // HP読めたならhp>0、読めなければlifeStateの4/5のみ除外
+    // HP読めたならhp>0、読めなければlifeStateの4/5のみ除外。
+    // lifeStateが読み壊れ(巨大int/float bits)でも4/5に偶然一致すると
+    // 生きてる敵が死体扱い→ESPから消える → 範囲外は生存扱い
     bool     alive() const {
         if (healthMax >= 10.f && healthMax <= 1000.f) return health > 0.f;
-        return lifeState != 4 && lifeState != 5;
+        if (lifeState >= 0 && lifeState <= 5) return lifeState != 4 && lifeState != 5;
+        return true;
     }
 };
 
@@ -748,11 +751,32 @@ public:
             std::vector<FTransform> bones;
         };
         std::vector<int> idx;
+        static std::unordered_map<uint64_t, uint64_t> s_dropLog;
         for (size_t i = 0; i < cands.size(); i++) {
             auto& c = cands[i];
-            if (!c.pawn) continue;
+            if (!c.pawn) {
+                // pawn=0: リスポーン待ち等で通常だが、特定敵が常時不可視の
+                // 原因切り分け用に診断 (10s/pawnスロットル)
+                auto lt = s_dropLog.find(c.ps);
+                if (lt == s_dropLog.end() || now - lt->second > 10000) {
+                    s_dropLog[c.ps] = now;
+                    dbglog("[drop] ps=%llx pawn=0 (no pawn linked)\n",
+                           (unsigned long long)c.ps);
+                }
+                continue;
+            }
             auto it = pinfo_.find(c.pawn);
-            if (it == pinfo_.end() || !it->second.root) continue;
+            if (it == pinfo_.end() || !it->second.root) {
+                auto lt = s_dropLog.find(c.pawn);
+                if (lt == s_dropLog.end() || now - lt->second > 10000) {
+                    s_dropLog[c.pawn] = now;
+                    dbglog("[drop] ps=%llx pawn=%llx team=%d %s (root未解決→ESP対象外)\n",
+                           (unsigned long long)c.ps,
+                           (unsigned long long)c.pawn, (int)c.team,
+                           it == pinfo_.end() ? "no-pinfo" : "root=0");
+                }
+                continue;
+            }
             idx.push_back((int)i);
         }
         // 2段階: D1=小さい値全員 / D2=画面内&生存のみボーン+C2W
@@ -1070,8 +1094,19 @@ public:
                   : visMode == 2 ? visFlag && visRT
                   : visMode == 4 ? visRTF
                                  : visRTF);
-            if (!std::isfinite(d.loc.x) || (d.loc.x == 0 && d.loc.y == 0 && d.loc.z == 0))
-                pi.fails++; else pi.fails = 0;
+            if (!std::isfinite(d.loc.x) || (d.loc.x == 0 && d.loc.y == 0 && d.loc.z == 0)) {
+                pi.fails++;
+                // 構築はされるがpos壊れでW2S失敗→不可視 の診断
+                static std::unordered_map<uint64_t, uint64_t> s_bpLog;
+                auto lt = s_bpLog.find(c.pawn);
+                if (lt == s_bpLog.end() || now - lt->second > 10000) {
+                    s_bpLog[c.pawn] = now;
+                    dbglog("[badpos] pawn=%llx root=%llx loc=(%.1f,%.1f,%.1f) fails=%d "
+                           "(位置読み失敗→描画不能)\n",
+                           (unsigned long long)c.pawn, (unsigned long long)pi.root,
+                           d.loc.x, d.loc.y, d.loc.z, pi.fails);
+                }
+            } else pi.fails = 0;
 
             // ボーン → ワールド座標 (component-space→c2w変換)
             bool headOk = false;
