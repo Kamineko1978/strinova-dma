@@ -1,0 +1,7 @@
+build/
+bin/
+memprocfs.zip
+*.o
+*.log
+strinova_dma.cfg
+debug.log
