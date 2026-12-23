@@ -127,7 +127,7 @@ private:
             int dx = pendX_.exchange(0);
             int dy = pendY_.exchange(0);
             int btn = pendBtn_.exchange(-1);
-            Pump([&](std::vector<Frame>& frames) {
+            bool ok = Pump([&](std::vector<Frame>& frames) {
                 int cnt = (int)frames.size();
                 if (cnt <= 0) return;
                 // dx,dyをNスロットへ均等分散 (ユーザ入力はそのまま保持)
@@ -142,6 +142,15 @@ private:
                     }
                 }
             });
+            // 失敗時は積算分を戻す — 捨てるとfetch失敗の度にaim移動が蒸発してガクつく
+            if (!ok) {
+                if (dx) pendX_.fetch_add(dx);
+                if (dy) pendY_.fetch_add(dy);
+                if (btn >= 0) pendBtn_ = btn;
+                // 暴走防止: 溜まりすぎたら丸ごと捨てる (長時間失敗で1万count溜まると復帰時に吹っ飛ぶ)
+                if (pendX_ > 2000 || pendX_ < -2000) pendX_ = 0;
+                if (pendY_ > 2000 || pendY_ < -2000) pendY_ = 0;
+            }
             Sleep(3);
         }
     }

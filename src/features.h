@@ -122,39 +122,43 @@ inline void AimThread() {
         //   汚染対策: ①方向一致必須 ②振幅0.02°..8° ③2tick分の送信で回収
         //   (マウス→回転の遅延を吸収) ④原点在通る回帰 Σcnt/Σdeg (対称ノイズに強い)
         //   ⑤減衰0.995 (~1.6s半減) でゲーム内感度変更にも自動追従
-        static FRotator ctrlPrev{}; static bool ctrlPrevOk = false;
         static float pendX = 0, pendY = 0;        // 評価待ち送信count (emitで加算)
-        static float pendPX = 0, pendPY = 0;      // 1tick前の送信count
         static float estDegX = 0, estCntX = 0, estDegY = 0, estCntY = 0;
         static float signX = 0.f, signY = 0.f;    // 送信極性EMA: >0=通常 <0=反転
-        if (ctrlPrevOk && usingCtrl) {
-            float dY = ctrlR.Yaw - ctrlPrev.Yaw;
-            float dP = ctrlR.Pitch - ctrlPrev.Pitch;
-            while (dY > 180.f) dY -= 360.f; while (dY < -180.f) dY += 360.f;
-            while (dP > 180.f) dP -= 360.f; while (dP < -180.f) dP += 360.f;
-            float sx = pendX + pendPX, sy = pendY + pendPY;
-            // 極性追跡 (方向ガード無し — 一致=+deg, 不一致=-deg で重み付けEMA)
-            if (sx != 0.f && fabsf(dY) > 0.02f && fabsf(dY) < 8.f) {
-                signX = signX * 0.995f
-                      + (((dY > 0) == (sx > 0)) ? 1.f : -1.f) * fabsf(dY);
+        // 40ms移動窓: USB遅延(10-30ms)で送信countと回転がずれるため、
+        // 2tick窓では対応が取れず est が永遠に収束しなかった。
+        // 同期間の Σcount vs Σdeg を比べれば遅延は窓端で相殺される
+        static float winCntX = 0, winCntY = 0;
+        static FRotator winR{}; static uint64_t winT = 0; static bool winOk = false;
+        winCntX += pendX; winCntY += pendY; pendX = pendY = 0;
+        if (usingCtrl && std::isfinite(ctrlR.Yaw)) {
+            if (!winOk) { winR = ctrlR; winT = now; winOk = true; }
+            else if (now - winT >= 40) {
+                float dY = ctrlR.Yaw - winR.Yaw, dP = ctrlR.Pitch - winR.Pitch;
+                while (dY > 180.f) dY -= 360.f; while (dY < -180.f) dY += 360.f;
+                while (dP > 180.f) dP -= 360.f; while (dP < -180.f) dP += 360.f;
+                float sx = winCntX, sy = winCntY;
+                // 極性追跡: 一致=+deg, 不一致=-deg の重み付けEMA (0.98/窓)
+                if (sx != 0.f && fabsf(dY) > 0.5f && fabsf(dY) < 30.f)
+                    signX = signX * 0.98f
+                          + (((dY > 0) == (sx > 0)) ? 1.f : -1.f) * fabsf(dY);
+                if (sy != 0.f && fabsf(dP) > 0.5f && fabsf(dP) < 30.f)
+                    signY = signY * 0.98f
+                          + (((dP > 0) == (sy > 0)) ? 1.f : -1.f) * fabsf(dP);
+                // cpd回帰: 方向一致サンプルのみ Σcnt/Σdeg (原点在通る推定)
+                if (sx != 0.f && fabsf(dY) > 0.5f && fabsf(dY) < 30.f
+                    && ((dY > 0) == (sx > 0))) {
+                    estDegX = estDegX * 0.99f + fabsf(dY);
+                    estCntX = estCntX * 0.99f + fabsf(sx);
+                }
+                if (sy != 0.f && fabsf(dP) > 0.5f && fabsf(dP) < 30.f
+                    && ((dP > 0) == (sy > 0))) {
+                    estDegY = estDegY * 0.99f + fabsf(dP);
+                    estCntY = estCntY * 0.99f + fabsf(sy);
+                }
+                winR = ctrlR; winT = now; winCntX = winCntY = 0;
             }
-            if (sy != 0.f && fabsf(dP) > 0.02f && fabsf(dP) < 8.f) {
-                signY = signY * 0.995f
-                      + (((dP > 0) == (sy > 0)) ? 1.f : -1.f) * fabsf(dP);
-            }
-            if (sx != 0.f && fabsf(dY) > 0.02f && fabsf(dY) < 8.f
-                && ((dY > 0) == (sx > 0))) {
-                estDegX = estDegX * 0.995f + fabsf(dY);
-                estCntX = estCntX * 0.995f + fabsf(sx);
-            }
-            if (sy != 0.f && fabsf(dP) > 0.02f && fabsf(dP) < 8.f
-                && ((dP > 0) == (sy > 0))) {
-                estDegY = estDegY * 0.995f + fabsf(dP);
-                estCntY = estCntY * 0.995f + fabsf(sy);
-            }
-        }
-        pendPX = pendX; pendPY = pendY; pendX = pendY = 0;
-        ctrlPrev = ctrlR; ctrlPrevOk = true;
+        } else { winOk = false; }
         // 極性: 一致蓄積が正なら+1, 負なら反転-1 (収束前の0は通常扱い)
         float sgnX = signX < 0.f ? -1.f : 1.f;
         float sgnY = signY < 0.f ? -1.f : 1.f;
@@ -166,15 +170,18 @@ inline void AimThread() {
         //   一致すれば乗算チェーン完結、ズレれば差分=ゲーム独自sensの存在示唆
         float axS = g.AxisSensX(), ayS = g.AxisSensY();
         static bool s_sensLogged = false;
-        if (!s_sensLogged && estCpdX > 0.01f && yawScale > 0.0001f) {
+        if (!s_sensLogged && estCpdX > 0.01f) {
             s_sensLogged = true;
             float asX = axS > 0.0001f ? axS : 1.f;
             float asY = ayS > 0.0001f ? ayS : 1.f;
-            float mX = 1.f / (yawScale * mouseSens * asX);
-            float mY = 1.f / (pitchScale * mouseSens * asY);
+            float mX = (yawScale > 0.0001f && mouseSens > 0.0001f)
+                       ? 1.f / (yawScale * mouseSens * asX) : 0.f;
+            float mY = (pitchScale > 0.0001f && mouseSens > 0.0001f)
+                       ? 1.f / (pitchScale * mouseSens * asY) : 0.f;
             dbglog("[sens] mem-cpd=%.2f/%.2f  est=%.2f/%.2f  ratio=%.3f/%.3f "
                    "(ys=%.4f ms=%.4f ax=%.4f ay=%.4f)\n",
-                   mX, mY, estCpdX, estCpdY, mX / estCpdX, mY / estCpdY,
+                   mX, mY, estCpdX, estCpdY,
+                   mX > 0.f ? mX / estCpdX : 0.f, mY > 0.f ? mY / estCpdY : 0.f,
                    yawScale, mouseSens, axS, ayS);
         }
         float memCpdX = (yawScale > 0.0001f && mouseSens > 0.0001f)
@@ -347,6 +354,19 @@ inline void AimThread() {
             if (std::isfinite(eloc.x) && fbOk) {
                 // ベース骨点 + root移動差分 → 新鮮な狙い点
                 FVector aw = fbAim + (eloc - fbPos);
+                // 狙い点の時間平滑: 骨スナップショットは30Hz更新なので
+                // アニメーション揺れがそのまま段差として現れガクつく。
+                // 0.45ブレンドで段差を吸収 (~16msで90%追従、遅延は実質無し)
+                // ターゲット変更時はリセットして旧位置への引きずりを防ぐ
+                {
+                    static uint64_t smTgt = 0;
+                    static FVector awSm{};
+                    if (tpawn != smTgt) { smTgt = tpawn; awSm = aw; }
+                    awSm.x += (aw.x - awSm.x) * 0.45f;
+                    awSm.y += (aw.y - awSm.y) * 0.45f;
+                    awSm.z += (aw.z - awSm.z) * 0.45f;
+                    aw = awSm;
+                }
 
                 // ---- 3. 予測 ----
                 float leadT = cfg.aimPredMs / 1000.f;
